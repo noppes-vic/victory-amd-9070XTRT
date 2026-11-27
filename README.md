@@ -8,13 +8,16 @@ an AMD Radeon RX 9070 XT (RDNA4)**, without adding run-time overhead. Everything
 victory-amd does is kept; this fork adds fixes on top and the tools used to
 find them.
 
+**For agents and contributors**: start with [AGENTS.md](AGENTS.md): what is
+fixed and proven, what is open, how to measure, and the pitfalls.
+
 **This repository contains no game content of any kind**: no executables,
 assets, shaders, or data from any title, and no instructions for obtaining
 them. You need your own legally obtained copy of a title. See
 [docs/asset-policy.md](docs/asset-policy.md). Diagnostic dumps and logs made
 with this fork are game-derived and stay in the game folder, never here.
 
-## Status (2026-11-27)
+## Status (2026-11-28)
 
 Tested on one PC: RX 9070 XT (driver 32.0.32029.2010), Ryzen 7 5800X3D,
 64 GB RAM, Windows 11, Series X profile, 4K output with FSR 4 Performance.
@@ -22,21 +25,17 @@ Tested on one PC: RX 9070 XT (driver 32.0.32029.2010), Ryzen 7 5800X3D,
 | | |
 |---|---|
 | Ray tracing off (`launch.cmd nort`) | clean picture, about 22 fps in the first rooms |
-| Ray tracing on (`launch.cmd`) | about 11-12 fps; rooms without windows look right; near windows bright speckle and flares remain (see below) |
+| Ray tracing on (`launch.cmd`) | about 11-12 fps; rooms without windows look right; near windows bright speckle and flares remain, worse or better from run to run |
 | Memory | about 38 GB private memory and 12 GB of VRAM with ray tracing on |
 
-**What is still wrong with ray tracing, and why** (details in
-[docs/rt-9070xt.md](docs/rt-9070xt.md)): the structures the title rebuilds
-every frame (characters and other moving objects) are corrupt. A dump of the
-card's ray-tracing memory showed 312 of 419 such structures with no valid
-header and others reaching past their slot into the next one. The title places
-compacted structures back to back with a size it reads from a small result
-slot; in 62 of 93 copies of one run that slot held another structure's size
-when the copy was recorded, so structures are copied over their neighbours.
-Rays that enter them read float data as node pointers; the NaNs and
-infinities that follow are the speckle and the flares. The static world's
-structures are healthy. The fix needs to know exactly when the title reads
-that slot; that measurement is the next step.
+**What is still wrong with ray tracing** (details and evidence in
+[docs/rt-9070xt.md](docs/rt-9070xt.md)): rays that leave a room follow bad
+pointers (150-300 pages a frame that are not the title's memory), read zeros or
+box bounds as child pointers, and the NaNs and infinities that follow become
+the speckle and flares. The static world's structures are healthy; the
+structures the title rebuilds every frame are partly overwritten. One cause of
+that is fixed (the size slots below, overlap 19.6 % -> 7.3 % of nodes); at
+least one more source is not found yet.
 
 ## What this fork changes (over victory-amd)
 
@@ -59,6 +58,11 @@ Ray tracing and shaders:
   Such pages are read-only to shaders, so the card never holds the only copy.
 - **Shader cache key**: `VICTORY_RDNA_FLOAT`, `VICTORY_RDNA_FLOAT_COMPUTE`
   and `VICTORY_HOST_RDNA` change translations and are now part of the key.
+- **Compaction size slots** (`VICTORY_BVH_SIZES_KEEP`, on): the slots the
+  builder's size program writes are no longer refreshed from title memory
+  before each size request. The title never touches them on the processor
+  (hardware watchpoints, a whole run); the refresh put old answers back over
+  newer ones the card held, and structures were copied over their neighbours.
 - **`VICTORY_RDNA_FLOAT_COMPUTE`**: the AMD float shortcuts (legacy multiply,
   max/min, med3, fract) for compute programs alone, to test them against the
   exact console behaviour (`launch.cmd exact`).
@@ -77,8 +81,15 @@ Tools:
 - `victory warm` takes `VICTORY_WARM_KEYS=<file>` to retry chosen pipelines
   (those the driver's compiler crashed on) in processes of their own.
 - Diagnostics: counters of ray-tracing pages found missing and why they were
-  refused (in the log's "title memory by address" line), and the trace of the
-  structure builder's size requests now says when each request was submitted.
+  refused (in the log's "title memory by address" line); the trace of the
+  structure builder's size requests says when each request was submitted; a
+  **slot watch** (diagnostics build, `VICTORY_BVH_TRACE=1`): hardware
+  watchpoints on the size slots on every thread, logging every read and write
+  with the value, the frame, whose code and its call path.
+- [scripts/rt-analysis/](scripts/rt-analysis/): offline tools for the logs,
+  light recordings and memory dumps (structure walker, size-request timeline,
+  slot-watch call paths with symbols, crash-list decoder). See its
+  [README](scripts/rt-analysis/README.md).
 - [scripts/9070xt/](scripts/9070xt/): the test launcher (`launch.cmd`) with a
   run summary, and `dump-now.cmd` for memory dumps. See its
   [README](scripts/9070xt/README.md).

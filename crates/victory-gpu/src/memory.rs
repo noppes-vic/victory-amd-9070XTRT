@@ -897,7 +897,7 @@ impl Memory {
 
     /// A small title buffer whose results come back, if its pages are
     /// windows of title memory itself (or a copy of the buffer's own).
-    fn small(&mut self, list: &HostList, start: u64, len: u64) {
+    fn small(&mut self, list: &HostList, start: u64, len: u64, asks: bool) {
         let mut at = start;
         while at < start + len {
             let page = at / PAGE;
@@ -906,7 +906,12 @@ impl Memory {
             if let Some(k) = self.copy_of(page)
                 && !self.pages.contains_key(&page)
             {
-                self.copies[k].refresh(list, at, n);
+                // Not for the builder's program of a structure's size
+                // ([`sizes_kept`]): its slots on the card hold answers not
+                // landed yet, which the title's memory would put back old.
+                if !(asks && sizes_kept()) {
+                    self.copies[k].refresh(list, at, n);
+                }
                 self.copies[k].gpu_writes(list, at, n);
                 self.stats.back += 1;
             }
@@ -1008,6 +1013,26 @@ const SIZES: usize = usize::MAX - (9 << 33);
 fn sizes_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether the slots the builder's program of a structure's size stores into
+/// are left as the card holds them when the next such program is submitted
+/// (`VICTORY_BVH_SIZES_KEEP`, on unless `0`), instead of being brought up to
+/// date from the title's memory first.
+///
+/// The title asks for a structure's compacted size into one of a few slots of
+/// a small buffer, and uses it on the card: in two runs (RX 9070 XT, hardware
+/// watchpoints on four slots for the whole run) its own code never read or
+/// wrote a slot on the processor. The slots' bytes in the title's memory are
+/// only what has come back, a frame behind the card. The refresh of the whole
+/// buffer before the next asking put those old bytes over answers the card
+/// held and had not sent back yet; the title then copied structures into
+/// places of another structure's size, over their neighbours (in a dump: 312
+/// of 419 per-frame structures the top levels named had no header left).
+/// docs/rt-9070xt.md.
+fn sizes_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_KEEP").is_none_or(|v| v != "0"))
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
@@ -1184,7 +1209,7 @@ pub(crate) fn ready(
                 && use_ == (Use::Builds { back: true })
                 && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
             {
-                m.small(list, start, len);
+                m.small(list, start, len, asks_size(written, constants, threads));
             }
             m.opens(at);
             if !packed && crate::shadow::in_buffer(at, 1).is_none() {
@@ -1277,11 +1302,257 @@ mod trace {
         sizes: HashMap<u64, (u64, u64)>,
         /// By structure, the slot its size was last asked into.
         slots: HashMap<u64, u64>,
+        /// Call paths of the slot watch's hits, numbered as first seen.
+        paths: HashMap<[u64; watch::FRAMES], usize>,
         said: u32,
     }
 
     /// Lines said from other threads (submission), at most.
     static SAID_ELSEWHERE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Hardware watchpoints on the slots the title asks structures' compacted
+    /// sizes into (the first four 8-byte slots it uses): every read or write
+    /// of one, by any thread, is noted with the thread, the code address, the
+    /// value seen and the frame, and said in [`Trace::look`]. To learn when
+    /// the title reads a size against when the answer lands (docs/rt-9070xt.md).
+    /// The debug registers are set on every thread of the process by a helper
+    /// thread (each thread suspended only while its context is set, nothing
+    /// allocated meanwhile), again every 300 frames for threads made since.
+    pub(super) mod watch {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+        use windows_sys::Win32::Foundation::{CloseHandle, EXCEPTION_SINGLE_STEP, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, EXCEPTION_POINTERS, GetThreadContext,
+            ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind, SetThreadContext, UNW_FLAG_NHANDLER,
+        };
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+            THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+        };
+
+        const RING: usize = 16384;
+        /// Return addresses kept per hit.
+        pub(crate) const FRAMES: usize = 10;
+        /// Per hit: thread, code address, watchpoint, value seen, frame, then
+        /// [`FRAMES`] return addresses (0: no more).
+        static EVENTS: [[AtomicU64; 5 + FRAMES]; RING] = [const { [const { AtomicU64::new(0) }; 5 + FRAMES] }; RING];
+        static HEAD: AtomicUsize = AtomicUsize::new(0);
+        static TAIL: AtomicUsize = AtomicUsize::new(0);
+        /// The watched slots (0: none).
+        pub(crate) static SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        /// The frame hits are noted with.
+        pub(crate) static FRAME: AtomicU64 = AtomicU64::new(0);
+
+        thread_local! {
+            /// In the handler on this thread: a hit then is not noted again.
+            static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// Runs on the thread that touched a slot, at any point of its code:
+        /// only atomics and one read of the slot, through the kernel (a read
+        /// here would trip the watch again).
+        unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system hands a valid record and context.
+            let (code, ctx) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, &mut *(*info).ContextRecord) };
+            if code != EXCEPTION_SINGLE_STEP {
+                return 0;
+            }
+            let hits = ctx.Dr6 & 0xF;
+            if hits == 0 {
+                return 0;
+            }
+            if INSIDE.with(|i| i.replace(true)) {
+                ctx.Dr6 = 0;
+                return -1;
+            }
+            for i in 0..4 {
+                if hits & (1 << i) == 0 {
+                    continue;
+                }
+                let slot = SLOTS[i].load(Relaxed);
+                let mut value = 0u64;
+                if slot != 0 {
+                    // SAFETY: eight bytes into a local; a kernel read of our own
+                    // memory does not trip a user-mode watch.
+                    unsafe {
+                        ReadProcessMemory(GetCurrentProcess(), slot as *const _, std::ptr::from_mut(&mut value).cast(), 8, std::ptr::null_mut());
+                    }
+                }
+                let e = &EVENTS[HEAD.fetch_add(1, Relaxed) % RING];
+                // SAFETY: a plain query.
+                e[0].store(u64::from(unsafe { GetCurrentThreadId() }), Relaxed);
+                e[1].store(ctx.Rip, Relaxed);
+                e[2].store(i as u64, Relaxed);
+                e[3].store(value, Relaxed);
+                e[4].store(FRAME.load(Relaxed), Relaxed);
+                // SAFETY: a copy of the context, walked with the unwind tables;
+                // the copy routines are leaves (the return address at rsp).
+                let frames = unsafe { walk(ctx) };
+                for (k, f) in frames.iter().enumerate() {
+                    e[5 + k].store(*f, Relaxed);
+                }
+            }
+            ctx.Dr6 = 0;
+            INSIDE.with(|i| i.set(false));
+            // EXCEPTION_CONTINUE_EXECUTION
+            -1
+        }
+
+        /// The return addresses above the code that touched a slot.
+        unsafe fn walk(ctx: &CONTEXT) -> [u64; FRAMES] {
+            #[repr(C, align(16))]
+            struct Aligned(CONTEXT);
+            // SAFETY: the context is plain data.
+            let mut c = Aligned(unsafe { std::ptr::read(ctx) });
+            let c = &mut c.0;
+            let mut out = [0u64; FRAMES];
+            for slot in &mut out {
+                let mut base = 0u64;
+                // SAFETY: queries of the loaded modules' unwind tables.
+                let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut base, std::ptr::null_mut()) };
+                if entry.is_null() {
+                    // A leaf: the return address is at rsp.
+                    let mut ret = 0u64;
+                    // SAFETY: a read of this thread's stack, through the kernel.
+                    let ok = unsafe {
+                        ReadProcessMemory(GetCurrentProcess(), c.Rsp as *const _, std::ptr::from_mut(&mut ret).cast(), 8, std::ptr::null_mut())
+                    };
+                    if ok == 0 {
+                        break;
+                    }
+                    c.Rip = ret;
+                    c.Rsp += 8;
+                } else {
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+                    // SAFETY: an entry for this address; the context is ours.
+                    unsafe {
+                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, entry, c, &mut data, &mut frame, std::ptr::null_mut());
+                    }
+                }
+                if c.Rip == 0 {
+                    break;
+                }
+                *slot = c.Rip;
+            }
+            out
+        }
+
+        /// Watches `slot` if one of the four is free and it is not watched yet;
+        /// whether it was added.
+        pub(crate) fn add(slot: u64) -> bool {
+            if slot == 0 || slot & 7 != 0 || SLOTS.iter().any(|s| s.load(Relaxed) == slot) {
+                return false;
+            }
+            SLOTS.iter().any(|s| s.compare_exchange(0, slot, Relaxed, Relaxed).is_ok())
+        }
+
+        /// Sets the watched slots on every thread but a helper's own; how many.
+        pub(crate) fn arm() -> usize {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            // SAFETY: a handler that only touches atomics and the slot.
+            ONCE.call_once(|| unsafe {
+                AddVectoredExceptionHandler(1, Some(handler));
+            });
+            let slots: [u64; 4] = std::array::from_fn(|i| SLOTS[i].load(Relaxed));
+            let mut dr7 = 0u64;
+            for (i, &s) in slots.iter().enumerate() {
+                if s != 0 {
+                    // Local enable; read or write (11); 8 bytes (10).
+                    dr7 |= (1 << (2 * i)) | (0b11 << (16 + 4 * i)) | (0b10 << (18 + 4 * i));
+                }
+            }
+            let helper = std::thread::spawn(move || {
+                // SAFETY: thread handles opened, used and closed here; a thread
+                // is suspended only while its debug registers are set, and
+                // nothing is allocated then (it may hold the heap's lock).
+                unsafe {
+                    let (me, pid) = (GetCurrentThreadId(), GetCurrentProcessId());
+                    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                    if snap == INVALID_HANDLE_VALUE {
+                        return 0;
+                    }
+                    let mut tids = Vec::with_capacity(1024);
+                    let mut e: THREADENTRY32 = std::mem::zeroed();
+                    e.dwSize = size_of::<THREADENTRY32>() as u32;
+                    let mut more = Thread32First(snap, &mut e) != 0;
+                    while more {
+                        if e.th32OwnerProcessID == pid && e.th32ThreadID != me {
+                            tids.push(e.th32ThreadID);
+                        }
+                        more = Thread32Next(snap, &mut e) != 0;
+                    }
+                    CloseHandle(snap);
+                    let mut armed = 0;
+                    for &tid in &tids {
+                        let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid);
+                        if h.is_null() {
+                            continue;
+                        }
+                        if SuspendThread(h) != u32::MAX {
+                            // The context must lie on 16 bytes (ERROR_NOACCESS otherwise).
+                            #[repr(C, align(16))]
+                            struct Aligned(CONTEXT);
+                            let mut aligned: Aligned = std::mem::zeroed();
+                            let ctx = &mut aligned.0;
+                            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+                            if GetThreadContext(h, ctx) != 0 {
+                                (ctx.Dr0, ctx.Dr1, ctx.Dr2, ctx.Dr3) = (slots[0], slots[1], slots[2], slots[3]);
+                                ctx.Dr7 = dr7;
+                                if SetThreadContext(h, ctx) != 0 {
+                                    armed += 1;
+                                }
+                            }
+                            ResumeThread(h);
+                        }
+                        CloseHandle(h);
+                    }
+                    armed
+                }
+            });
+            helper.join().unwrap_or(0)
+        }
+
+        /// Hits noted since the last call: thread, code address, slot, value,
+        /// frame, return addresses.
+        pub(crate) fn drain() -> Vec<(u64, u64, u64, u64, u64, [u64; FRAMES])> {
+            let head = HEAD.load(Relaxed);
+            let tail = TAIL.swap(head, Relaxed).max(head.saturating_sub(RING));
+            (tail..head)
+                .map(|n| {
+                    let e = &EVENTS[n % RING];
+                    let slot = SLOTS[(e[2].load(Relaxed) & 3) as usize].load(Relaxed);
+                    let frames = std::array::from_fn(|k| e[5 + k].load(Relaxed));
+                    (e[0].load(Relaxed), e[1].load(Relaxed), slot, e[3].load(Relaxed), e[4].load(Relaxed), frames)
+                })
+                .collect()
+        }
+
+        /// Whose code is at `rip`: a module loaded the usual way is ours (the
+        /// layer, the system); the title's images are mapped by our loader.
+        pub(crate) fn whose(rip: u64) -> String {
+            // SAFETY: plain queries about an address.
+            unsafe {
+                let mut module = std::ptr::null_mut();
+                let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+                if GetModuleHandleExW(flags, rip as *const u16, &mut module) != 0 {
+                    return format!("layer {:#x}+{:#x}", module as usize, rip - module as u64);
+                }
+                let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if VirtualQuery(rip as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+                    let base = m.AllocationBase as u64;
+                    return format!("title {base:#x}+{:#x}", rip - base);
+                }
+                format!("{rip:#x}")
+            }
+        }
+    }
 
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1297,7 +1568,7 @@ mod trace {
     impl Trace {
         fn say(&mut self, text: String) {
             self.said += 1;
-            if self.said < 6000 {
+            if self.said < 200_000 {
                 tracing::info!("bvh trace: {text}");
             }
         }
@@ -1305,6 +1576,22 @@ mod trace {
         pub(super) fn look(&mut self, frame: u64) {
             if !on() {
                 return;
+            }
+            watch::FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+            for (thread, rip, slot, value, seen, frames) in watch::drain() {
+                let who = watch::whose(rip);
+                let next = self.paths.len();
+                let path = *self.paths.entry(frames).or_insert(next);
+                if path == next {
+                    let named: Vec<String> = frames.iter().take_while(|&&f| f != 0).map(|&f| watch::whose(f)).collect();
+                    self.say(format!("path {path}: {}", named.join(" <- ")));
+                }
+                self.say(format!("frame {frame}: slot {slot:#x} touched in frame {seen} by {who} (thread {thread}, path {path}), holds {value:#x}"));
+            }
+            // Threads the title made since are watched too.
+            if frame.is_multiple_of(300) && watch::SLOTS.iter().any(|s| s.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+                let armed = watch::arm();
+                self.say(format!("frame {frame}: slot watch set again on {armed} threads"));
             }
             let mut gone = Vec::new();
             for i in 0..self.asked.len() {
@@ -1352,10 +1639,14 @@ mod trace {
                 if mode == 1 {
                     self.asked.push((frame, at, structure, was));
                     self.slots.insert(structure, at);
+                    if watch::add(at) {
+                        let armed = watch::arm();
+                        self.say(format!("frame {frame}: slot {at:#x} watched on {armed} threads"));
+                    }
                     // When the list that asks is submitted (its deferred
                     // steps run then): against the frame the title reads.
                     host_list.defer_host(move || {
-                        if SAID_ELSEWHERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+                        if SAID_ELSEWHERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100_000 {
                             tracing::info!(
                                 "bvh trace: frame {}: list {list:x} submitted, it asks the size of {structure:#x} (asked in {frame})",
                                 crate::frame::current()
@@ -1490,6 +1781,40 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slot watch catches a read and a write of a watched slot made by
+    /// another thread, with the value it then holds, and names our code.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_slot_watch_sees_reads_and_writes() {
+        use super::trace::watch;
+        let slot = Box::new(std::sync::atomic::AtomicU64::new(0x1234));
+        let at = std::ptr::from_ref(&*slot) as u64;
+        // The thread exists before the watch is set, as the title's do.
+        let go = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let reader = {
+            let (at, go) = (at as usize, go.clone());
+            std::thread::spawn(move || {
+                go.wait();
+                // SAFETY: the box outlives the thread (joined below).
+                let s = unsafe { &*(at as *const std::sync::atomic::AtomicU64) };
+                let seen = s.load(std::sync::atomic::Ordering::SeqCst);
+                s.store(0x5678, std::sync::atomic::Ordering::SeqCst);
+                seen
+            })
+        };
+        assert!(watch::add(at));
+        assert!(watch::arm() > 0);
+        go.wait();
+        assert_eq!(reader.join().unwrap(), 0x1234);
+        let hits: Vec<_> = watch::drain().into_iter().filter(|h| h.2 == at).collect();
+        assert!(hits.iter().all(|h| h.5[0] != 0 && h.5[1] != 0), "a call path of more than one frame for every hit: {:x?}", hits.iter().map(|h| h.5).collect::<Vec<_>>());
+        assert!(hits.len() >= 2, "{hits:x?}");
+        assert!(hits.iter().any(|h| h.3 == 0x5678), "{hits:x?}");
+        assert!(watch::whose(hits[0].1).starts_with("layer"), "{}", watch::whose(hits[0].1));
+        watch::SLOTS.iter().for_each(|s| s.store(0, std::sync::atomic::Ordering::Relaxed));
+        watch::arm();
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

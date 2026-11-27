@@ -50,3 +50,7 @@ in place, and the shaders translated again, at the next start.
 Runs with a changed translation (`exact`) or a new executable (`trace`) need
 their pipelines built first (`warm`, or a run or two), or passes are missing
 and the picture is washed out until the driver has built them.
+
+`trace` runs also log the size-slot watch (hardware watchpoints on the
+structure builder's size slots). The logs, light recordings and dumps are read
+by the tools in [../rt-analysis](../rt-analysis/README.md).

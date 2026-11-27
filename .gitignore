@@ -76,3 +76,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Python bytecode of the analysis scripts
+__pycache__/
+*.pyc
