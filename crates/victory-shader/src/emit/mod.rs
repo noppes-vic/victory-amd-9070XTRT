@@ -245,6 +245,19 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// [`rdna_float`] for compute programs alone (`VICTORY_RDNA_FLOAT_COMPUTE`;
+/// unset: [`rdna::ALL`], the same as the others): which of the shortcuts the
+/// programs that trace rays, resolve the light and keep its history take,
+/// while the drawing programs keep theirs. Part of the translation, as
+/// [`rdna_float`] is.
+pub fn rdna_float_compute() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_RDNA_FLOAT_COMPUTE").ok();
+        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+    })
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -2561,7 +2574,7 @@ mod tests {
             ],
             io: crate::native::StageIo::Cs(crate::native::ComputeIo {
                 rsrc2: 5 << 1,
-                threads: [7, 1, 1],
+                threads: [15, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -2604,6 +2617,9 @@ mod tests {
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
                 7.0f32, 3.0, -1.0, 1e-40, 1.0, 1e35, 1e-35, 1e-36, 0.0, 0.0, -1.0, 0.0, -1e35, 1e35,
+                // `0 / x`, `x / Inf` and overflow (LibsMQG/hle-d3d12-7900xtx).
+                0.0, 1.0, -0.0, 1.0, 0.0, -2.0, 1.0, f32::INFINITY, -1.0, f32::INFINITY,
+                f32::INFINITY, f32::INFINITY, 1e38, 1e-38, -1e38, 1e-38,
             ]
             .into_iter()
             .map(f32::to_bits)
@@ -2626,7 +2642,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let got: Vec<f32> = out[0][..7].iter().copied().map(f32::from_bits).collect();
+            let got: Vec<f32> = out[0][..15].iter().copied().map(f32::from_bits).collect();
             assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "got {:?}", got);
             assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits());
             assert!(
@@ -2649,6 +2665,14 @@ mod tests {
                 got[6],
                 out[0][6]
             );
+            assert_eq!(out[0][7], 0.0f32.to_bits(), "+0/1");
+            assert_eq!(out[0][8], (-0.0f32).to_bits(), "-0/1");
+            assert_eq!(out[0][9], (-0.0f32).to_bits(), "+0/-2");
+            assert_eq!(out[0][10], 0.0f32.to_bits(), "1/+Inf");
+            assert_eq!(out[0][11], (-0.0f32).to_bits(), "-1/+Inf");
+            assert_eq!(out[0][12], 0xFFC0_0000, "+Inf/+Inf");
+            assert_eq!(out[0][13], f32::INFINITY.to_bits(), "1e38/1e-38");
+            assert_eq!(out[0][14], f32::NEG_INFINITY.to_bits(), "-1e38/1e-38");
         }
     }
 

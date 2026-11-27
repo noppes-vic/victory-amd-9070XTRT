@@ -50,11 +50,24 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    // `VICTORY_WARM_KEYS=<file>`: only the pipelines with these keys (the
+    // first word of each line, as in `warm-bad.txt`), made or listed bad
+    // before or not: to try again ones the driver's compiler crashed on.
+    let only: Option<HashSet<String>> = std::env::var_os("VICTORY_WARM_KEYS").map(|file| {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+            .collect()
+    });
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            match &only {
+                Some(only) => only.contains(key),
+                None => (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key)),
+            }
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));

@@ -123,6 +123,14 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_NAN_GUARD",
+            "VICTORY_NAN_GUARD_STORES",
+            // The AMD host shortcuts for float edge cases (legacy multiply,
+            // max/min, med3, fract): without them here a run with
+            // `VICTORY_RDNA_FLOAT=0` was served the shortcut translations.
+            "VICTORY_RDNA_FLOAT",
+            "VICTORY_RDNA_FLOAT_COMPUTE",
+            "VICTORY_HOST_RDNA",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

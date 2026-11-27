@@ -101,11 +101,29 @@ const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
-/// Pages taken from the faults, of one frame and in all, at most: a ray in a
-/// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
+/// Pages taken from the faults in one frame, at most: a ray in a structure
+/// that is not right goes anywhere, and 2,048 a frame took all the pages there
+/// are in the first seconds (run light-4).
 const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
+
+/// Pages taken from the faults held at once, at most (`VICTORY_MEMORY_FAULT_MB`,
+/// 512 by default): a pool, the oldest given back for new ones
+/// ([`Memory::room_for_fault`]). It was 2,048 pages (128 MB) for the whole
+/// run: every run on an RX 9070 XT reached that in its first seconds, and from
+/// then on 140-780 pages a frame of real ray-tracing data in title memory
+/// (rooms entered later, rays out through windows) read zeros for the rest of
+/// the run: speckled, over-bright indirect light indoors. Only the title's own
+/// committed GPU memory is taken ([`Memory::possible`]), so wild pointers do
+/// not use this up. Such pages are read-only to shaders until something names
+/// them itself, so the card never holds the only copy of what is in them and
+/// giving one back loses nothing.
+fn faults_all() -> usize {
+    static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_FAULT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512);
+        (mb.saturating_mul(1 << 20) / PAGE) as usize
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -132,7 +150,19 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// Taken only because a shader found it missing: read-only to shaders
+    /// (so the card never holds the only copy of what is in it) and given
+    /// back when the pool of such pages is full ([`Memory::room_for_fault`]).
+    /// Anything that names the page itself makes it an ordinary page.
+    fault: bool,
 }
+
+/// A page taken from a fault is given back no sooner than this many frames
+/// after it came (pages a room's rays need are not thrown out at once).
+const FAULT_AGE: u64 = 90;
+/// A place a page was given back from is used again after so many frames:
+/// work in flight may still read it through the directory it had.
+const COOL: u64 = 2 * YOUNG;
 
 /// A packed structure the builder came to.
 struct Packed {
@@ -169,8 +199,16 @@ struct Memory {
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
-    /// Pages taken from faults.
+    /// Pages taken from faults, since the start.
     faulted: usize,
+    /// Pages taken from faults that may be given back, oldest first: the
+    /// page and the frame it came (an entry whose page is no longer such a
+    /// page, or came again since, is passed over).
+    fault_pool: std::collections::VecDeque<(u64, u64)>,
+    /// Places given back: the frame, the copy, the address in the arena.
+    cooling: std::collections::VecDeque<(u64, usize, usize)>,
+    /// The pages in `order` (a page given back and taken again is listed once).
+    ordered: std::collections::HashSet<u64>,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -203,6 +241,22 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// Pages taken from faults given back; frames in which a fault found no
+    /// room (every such page younger than [`FAULT_AGE`]).
+    given_back: u64,
+    no_room: u64,
+    /// Pages found missing, by what was done: taken now; already in an arena
+    /// (taken since the shader ran, or the card did not see it yet); already
+    /// in a title buffer's copy or a window; not the title's memory or no
+    /// place; left for a later frame (the cap of a frame, or no room).
+    why: [u64; 5],
+    /// Frames since pages already in an arena came, summed over `why[1]`.
+    placed_age: u64,
+    /// Pages turned down by [`Memory::possible`]: nothing committed, part of
+    /// the page committed, committed but not write-watched, below 4 GiB or
+    /// past the directory; a few of each.
+    turned: [u64; 4],
+    turned_some: [Vec<u64>; 4],
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -250,6 +304,9 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            fault_pool: Default::default(),
+            cooling: Default::default(),
+            ordered: Default::default(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -283,15 +340,37 @@ impl Memory {
     fn possible(&mut self, page: u64) -> bool {
         // Not the last entry: addresses past the directory read it, and it
         // stays empty.
-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+        if self.refused.contains(&page) {
+            return false;
+        }
+        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+            self.refused.insert(page);
+            self.stats.turned[3] += 1;
+            if self.stats.turned_some[3].len() < 6 {
+                self.stats.turned_some[3].push(page * PAGE);
+            }
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let whole = crate::texture::committed(at as *const u8, PAGE as usize);
+        let ours = whole && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
+            // Why (counted, with a few addresses, for the report): nothing of
+            // it committed, part of it (in 4 KiB pages), or all of it but not
+            // memory the write watch knows.
+            let kind = if whole {
+                2
+            } else if (0..PAGE as usize / 4096).any(|i| crate::texture::committed((at + i * 4096) as *const u8, 4096)) {
+                1
+            } else {
+                0
+            };
+            self.stats.turned[kind] += 1;
+            if self.stats.turned_some[kind].len() < 6 {
+                self.stats.turned_some[kind].push(page * PAGE);
+            }
         }
         ours
     }
@@ -322,6 +401,8 @@ impl Memory {
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
         if self.copy_of(page).is_some() {
+            // Named by something other than a fault: an ordinary page again.
+            self.promote(page);
             return true;
         }
         if !self.possible(page) {
@@ -404,9 +485,61 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
-        self.order.push(page);
+        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false, fault: false });
+        if self.ordered.insert(page) {
+            self.order.push(page);
+        }
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+    }
+
+    /// A page taken from a fault that something names itself: shaders may
+    /// store in it, and it is not given back.
+    fn promote(&mut self, page: u64) {
+        let Some(held) = self.pages.get_mut(&page) else { return };
+        if !held.fault {
+            return;
+        }
+        held.fault = false;
+        let entry = self.entry(page);
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { entry.write_volatile(entry.read_volatile() & !MEMORY_READ_ONLY) };
+    }
+
+    /// Whether another page may be taken from a fault: the pool of such pages
+    /// has room, or its oldest page is old enough to be given back (it is).
+    fn room_for_fault(&mut self) -> bool {
+        let most = faults_all();
+        while self.fault_pool.len() >= most.max(1) {
+            let Some(&(page, born)) = self.fault_pool.front() else { break };
+            // Passed over: made ordinary since, or given back and taken again.
+            let still = self.pages.get(&page).is_some_and(|h| h.fault && h.born == born);
+            if !still {
+                self.fault_pool.pop_front();
+                continue;
+            }
+            if born + FAULT_AGE > self.frame {
+                return false;
+            }
+            self.fault_pool.pop_front();
+            if let Some(held) = self.pages.remove(&page) {
+                // SAFETY: an entry of the directory, under the mutex.
+                unsafe { self.entry(page).write_volatile(0) };
+                self.cooling.push_back((self.frame, held.copy, held.at));
+                self.stats.given_back += 1;
+            }
+        }
+        true
+    }
+
+    /// Places given back long enough ago are free again.
+    fn cool(&mut self) {
+        while let Some(&(frame, copy, at)) = self.cooling.front() {
+            if frame + COOL > self.frame {
+                break;
+            }
+            self.cooling.pop_front();
+            self.free.push((copy, at));
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -443,6 +576,7 @@ impl Memory {
             if self.pages.contains_key(&page) {
                 self.bring(page, page + 1);
             } else {
+                self.ordered.remove(&page);
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
                     break;
@@ -675,10 +809,49 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        let mut room = true;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            // Why a page found missing is not taken now (counted, see the report).
+            if self.copy_of(page).is_some() {
+                match self.pages.get(&page) {
+                    Some(held) => {
+                        self.stats.why[1] += 1;
+                        self.stats.placed_age += self.frame.saturating_sub(held.born);
+                    }
+                    None => self.stats.why[2] += 1,
+                }
+                continue;
+            }
+            if made >= FAULTS || !room {
+                self.stats.why[4] += 1;
+                continue;
+            }
+            if !self.room_for_fault() {
+                self.stats.no_room += 1;
+                self.stats.why[4] += 1;
+                room = false;
+                continue;
+            }
+            if !self.map(page) {
+                self.stats.why[3] += 1;
+                continue;
+            }
+            self.stats.why[0] += 1;
+            {
                 made += 1;
                 self.faulted += 1;
+                // Only pages in arenas are pooled: pages of title buffers'
+                // copies and windows take no arena memory.
+                let frame = self.frame;
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.fault = true;
+                    let born = held.born;
+                    let entry = self.entry(page);
+                    // SAFETY: an entry of the directory, under the mutex.
+                    unsafe { entry.write_volatile(entry.read_volatile() | MEMORY_READ_ONLY) };
+                    debug_assert_eq!(born, frame);
+                    self.fault_pool.push_back((page, born));
+                }
                 self.bring(page, page + 1);
             }
         }
@@ -765,7 +938,7 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; fault pool {} pages ({} MB), {:.1} given back, {} frames without room; found missing per frame: {:.1} taken, {:.1} in an arena already (came {:.1} frames before), {:.1} in a buffer copy, {:.1} refused, {:.1} left for later; turned down per frame: {:.1} nothing committed {:x?}, {:.1} partly committed {:x?}, {:.1} committed but not watched {:x?}, {:.1} below 4 GiB {:x?}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -787,7 +960,25 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            self.pages.values().filter(|h| h.fault).count(),
+            (self.pages.values().filter(|h| h.fault).count() as u64 * PAGE) >> 20,
+            s.given_back as f64 / frames,
+            s.no_room,
+            s.why[0] as f64 / frames,
+            s.why[1] as f64 / frames,
+            s.placed_age as f64 / s.why[1].max(1) as f64,
+            s.why[2] as f64 / frames,
+            s.why[3] as f64 / frames,
+            s.why[4] as f64 / frames,
+            s.turned[0] as f64 / frames,
+            s.turned_some[0],
+            s.turned[1] as f64 / frames,
+            s.turned_some[1],
+            s.turned[2] as f64 / frames,
+            s.turned_some[2],
+            s.turned[3] as f64 / frames,
+            s.turned_some[3]
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -912,6 +1103,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.cool();
         m.take_faults();
         m.look_again();
         m.report();
@@ -1083,8 +1275,13 @@ mod trace {
         asked: Vec<(u64, u64, u64, u64)>,
         /// By structure, what its size was when last seen to change.
         sizes: HashMap<u64, (u64, u64)>,
+        /// By structure, the slot its size was last asked into.
+        slots: HashMap<u64, u64>,
         said: u32,
     }
+
+    /// Lines said from other threads (submission), at most.
+    static SAID_ELSEWHERE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1140,6 +1337,7 @@ mod trace {
                 return;
             }
             let _ = addresses;
+            let host_list = list;
             let list = std::ptr::from_ref(list) as usize & 0xFFFF_FFFF;
             if threads == Some([1, 1, 1])
                 && let [lo, hi, mode, ..] = *constants
@@ -1153,13 +1351,29 @@ mod trace {
                 self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}"));
                 if mode == 1 {
                     self.asked.push((frame, at, structure, was));
+                    self.slots.insert(structure, at);
+                    // When the list that asks is submitted (its deferred
+                    // steps run then): against the frame the title reads.
+                    host_list.defer_host(move || {
+                        if SAID_ELSEWHERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+                            tracing::info!(
+                                "bvh trace: frame {}: list {list:x} submitted, it asks the size of {structure:#x} (asked in {frame})",
+                                crate::frame::current()
+                            );
+                        }
+                    });
                 }
             } else if threads == Some([32, 1, 1])
                 && let [from, to] = *written
                 && [from, to].iter().all(|&a| a >= 1 << 32 && crate::shadow::in_buffer(a, 1).is_none())
             {
                 let known = self.sizes.get(&from).copied();
-                self.say(format!("frame {frame} list {list:x}: copies {from:#x} to {to:#x} constants {:x?}, its size was {known:x?}", &constants[..constants.len().min(4)]));
+                // What the slot holds as the title records the copy: what it read.
+                let slot = self.slots.get(&from).map(|&at| (at, value(at)));
+                self.say(format!(
+                    "frame {frame} list {list:x}: copies {from:#x} to {to:#x} constants {:x?}, its size was {known:x?}, slot now {slot:x?}",
+                    &constants[..constants.len().min(4)]
+                ));
             }
         }
     }

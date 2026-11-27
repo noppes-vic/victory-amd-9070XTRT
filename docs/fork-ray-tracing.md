@@ -106,6 +106,9 @@ dispatches, faults and what came.
 
 ## Known gaps
 
+(Measured again on an RX 9070 XT, with a dump of the arenas walked offline:
+[rt-9070xt.md](rt-9070xt.md).)
+
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of
   275 in light-15). Part of the cause, run light-11's trace (`VICTORY_BVH_TRACE=1`): the title asks for a new
   structure's compacted size, reads it one or two frames later without looking
